@@ -430,6 +430,7 @@ run_io_demo() {
 parse_active_devices() {
     file=$1
     config_cnt=$2
+    op_desc=$3
     found=0
 
     while IFS= read -r line;
@@ -437,6 +438,10 @@ parse_active_devices() {
         [[ $line == *"| perftest self cfg#$config_cnt "* ]] || continue
 
         IFS= read -r line || return 1  # | remote memory write by ucp_put* from host memory to host                                            |
+        # Require the space after the description, so ucp_put*(fast-completion)
+        # and ucp_put*(multi) tables are not taken for the ucp_put* table
+        [[ -z "${op_desc}" || $line == *"| ${op_desc} "* ]] || continue
+
         IFS= read -r line || return 1  # +--------+-------------+------------------------------------------------------------------------------+
         IFS= read -r line || return 1  # | Range  | Description |                                    Config                                    |
         IFS= read -r line || return 1  # +--------+-------------+------------------------------------------------------------------------------+
@@ -447,7 +452,7 @@ parse_active_devices() {
 
     if [[ $found -ne 1 ]];
 	then
-        echo "Error: Failed to find protocol configuration count $config_cnt in standard out" >&2 
+        echo "Error: Failed to find protocol configuration count $config_cnt for '${op_desc}' in standard out" >&2
         return 1
     fi
 
@@ -469,8 +474,9 @@ verify_active_devices() {
     file=$1
     config_cnt=$2
     expected=$3
+    op_desc=$4
 
-    actual=$(parse_active_devices "$file" "$config_cnt") || return 1
+    actual=$(parse_active_devices "$file" "$config_cnt" "$op_desc") || return 1
     actual_sorted=$(echo "$actual" | sort | paste -sd' ')
     expected_sorted=$(echo "$expected" | tr ' ' '\n' | sort | paste -sd' ')
 
@@ -483,6 +489,60 @@ verify_active_devices() {
     fi
 
     return 0
+}
+
+#
+# Verify the ucx_perftest process is alive and keeps printing progress reports
+#
+verify_perftest_progress() {
+	pid=$1
+	file=$2
+	wait_seconds=$3
+	# Plain report, or the same report with the OpenMP "[thread N]" prefix
+	report_regex='^(\[thread [0-9]+])? *[0-9]+( +[0-9.]+){7}$'
+
+	reports_before=$(grep -cE "${report_regex}" "${file}" || true)
+	sleep ${wait_seconds}
+
+	if ! kill -0 ${pid} 2>/dev/null;
+	then
+		echo "Error: ucx_perftest process ${pid} is not running"
+		tail -n 20 "${file}"
+		return 1
+	fi
+
+	reports_after=$(grep -cE "${report_regex}" "${file}" || true)
+	if [[ ${reports_after} -le ${reports_before} ]];
+	then
+		echo "Error: ucx_perftest printed no progress report in ${wait_seconds} seconds"
+		tail -n 20 "${file}"
+		return 1
+	fi
+
+	return 0
+}
+
+#
+# Verify a fault tolerance step: the put protocol uses the expected devices and
+# the ucx_perftest traffic keeps running
+#
+verify_fault_tolerance_step() {
+	pid=$1
+	file=$2
+	config_cnt=$3
+	expected=$4
+
+	if [[ -z "${expected}" ]];
+	then
+		# No put completes without a device, so the put table may never be
+		# printed for the last configuration
+		verify_active_devices "${file}" ${config_cnt} "" ""
+		return
+	fi
+
+	verify_active_devices "${file}" ${config_cnt} "${expected}" \
+			"remote memory write by ucp_put*" &&
+		verify_perftest_progress ${pid} "${file}" 3
 }
 
 #
@@ -550,11 +610,13 @@ run_ucx_perftest_fault_tolerance() {
 		-l"
 
 	taskset -c ${affinity} ${test_exe} ${args} > ${output_file} 2>&1 &
-	background_pids+=($!)
+	perftest_pid=$!
+	background_pids+=(${perftest_pid})
 
 	sleep ${settle_seconds} 
 
-	if ! verify_active_devices ${output_file} ${config_cnt} "${devices}";
+	if ! verify_fault_tolerance_step ${perftest_pid} ${output_file} \
+			${config_cnt} "${devices}";
 	then
 		kill_background_processes "${background_pids[@]}"
 		return 1
@@ -574,7 +636,8 @@ run_ucx_perftest_fault_tolerance() {
 
 		expected_devices=$(echo "$expected_devices" | tr ' ' '\n' | grep -vFx "$dev" | paste -sd' ')
 
-		if ! verify_active_devices ${output_file} ${config_cnt} "${expected_devices}";
+		if ! verify_fault_tolerance_step ${perftest_pid} ${output_file} \
+				${config_cnt} "${expected_devices}";
 		then
 			kill_background_processes "${background_pids[@]}"
 			return 1
