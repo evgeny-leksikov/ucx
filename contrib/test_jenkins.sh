@@ -432,22 +432,31 @@ parse_active_devices() {
     config_cnt=$2
     op_desc=$3
     found=0
+    data_line=""
 
     while IFS= read -r line;
 	do
-        [[ $line == *"| perftest self cfg#$config_cnt "* ]] || continue
+        if [[ "${config_cnt}" == "latest" ]];
+		then
+            [[ $line == *"| perftest self cfg#"* ]] || continue
+        else
+            [[ $line == *"| perftest self cfg#$config_cnt "* ]] || continue
+        fi
 
-        IFS= read -r line || return 1  # | remote memory write by ucp_put* from host memory to host                                            |
+        IFS= read -r line || break  # | remote memory write by ucp_put* from host memory to host                                            |
         # Require the space after the description, so ucp_put*(fast-completion)
         # and ucp_put*(multi) tables are not taken for the ucp_put* table
         [[ -z "${op_desc}" || $line == *"| ${op_desc} "* ]] || continue
 
-        IFS= read -r line || return 1  # +--------+-------------+------------------------------------------------------------------------------+
-        IFS= read -r line || return 1  # | Range  | Description |                                    Config                                    |
-        IFS= read -r line || return 1  # +--------+-------------+------------------------------------------------------------------------------+
-        IFS= read -r line || return 1  # | 0..inf | zero-copy   | 34% on rc_mlx5/mlx5_0:1, 34% on rc_mlx5/mlx5_2:1 and 32% on rc_mlx5/mlx5_1:1 |
+        IFS= read -r line || break  # +--------+-------------+------------------------------------------------------------------------------+
+        IFS= read -r line || break  # | Range  | Description |                                    Config                                    |
+        IFS= read -r line || break  # +--------+-------------+------------------------------------------------------------------------------+
+        IFS= read -r line || break  # | 0..inf | zero-copy   | 34% on rc_mlx5/mlx5_0:1, 34% on rc_mlx5/mlx5_2:1 and 32% on rc_mlx5/mlx5_1:1 |
+        data_line=$line
 		found=1
-        break
+        # "latest" keeps scanning so a reused configuration index is not hidden
+        # by the table printed at startup
+        [[ "${config_cnt}" == "latest" ]] || break
     done < "$file"
 
     if [[ $found -ne 1 ]];
@@ -456,7 +465,7 @@ parse_active_devices() {
         return 1
     fi
 
-    for word in $line;
+    for word in $data_line;
 	do
         if [[ $word == */*:* ]];
 		then
@@ -468,6 +477,21 @@ parse_active_devices() {
 }
 
 #
+# Return 0 when the selected protocol table lists exactly the expected devices
+#
+active_devices_match() {
+    file=$1
+    config_cnt=$2
+    expected=$3
+    op_desc=$4
+
+    actual=$(parse_active_devices "$file" "$config_cnt" "$op_desc" 2>/dev/null) || return 1
+    actual_sorted=$(echo "$actual" | sort | paste -sd' ')
+    expected_sorted=$(echo "$expected" | tr ' ' '\n' | sort | paste -sd' ')
+    [[ "${actual_sorted}" == "${expected_sorted}" ]]
+}
+
+#
 # Verify expected devices match the active device list
 #
 verify_active_devices() {
@@ -476,19 +500,18 @@ verify_active_devices() {
     expected=$3
     op_desc=$4
 
-    actual=$(parse_active_devices "$file" "$config_cnt" "$op_desc") || return 1
-    actual_sorted=$(echo "$actual" | sort | paste -sd' ')
-    expected_sorted=$(echo "$expected" | tr ' ' '\n' | sort | paste -sd' ')
-
-    if [[ "$actual_sorted" != "$expected_sorted" ]];
+    if active_devices_match "${file}" "${config_cnt}" "${expected}" "${op_desc}";
 	then
-        echo "Error: configuration ${config_cnt} device mismatch"
-        echo "  expected: ${expected_sorted}"
-        echo "  actual:   ${actual_sorted}"
-        return 1
+        return 0
     fi
 
-    return 0
+    actual=$(parse_active_devices "$file" "$config_cnt" "$op_desc" 2>/dev/null || true)
+    actual_sorted=$(echo "$actual" | sort | paste -sd' ')
+    expected_sorted=$(echo "$expected" | tr ' ' '\n' | sort | paste -sd' ')
+    echo "Error: configuration ${config_cnt} device mismatch"
+    echo "  expected: ${expected_sorted}"
+    echo "  actual:   ${actual_sorted}"
+    return 1
 }
 
 #
@@ -543,6 +566,169 @@ verify_fault_tolerance_step() {
 	verify_active_devices "${file}" ${config_cnt} "${expected}" \
 			"remote memory write by ucp_put*" &&
 		verify_perftest_progress ${pid} "${file}" 3
+}
+
+#
+# Moment bandwidth and moment message rate of each ucx_perftest progress line.
+# Columns are: iterations, percentile latency, moment latency, total latency,
+# moment bandwidth, total bandwidth, moment message rate, total message rate.
+#
+perftest_progress_samples() {
+	file=$1
+	regex='^(\[thread [0-9]+])? *[0-9]+( +[0-9.]+){7}$'
+
+	grep -E "${regex}" "${file}" | awk '{print $(NF-3), $(NF-1)}'
+}
+
+#
+# Median of the last three moment-bandwidth samples. One rail of noise should
+# not move this off the steady rate.
+#
+perftest_baseline_bw() {
+	file=$1
+	samples=$(perftest_progress_samples "${file}" | awk '{print $1}' | tail -3)
+
+	if [[ $(echo "${samples}" | grep -c .) -lt 3 ]];
+	then
+		echo "Error: fewer than 3 ucx_perftest progress lines before the fault" >&2
+		return 1
+	fi
+
+	echo "${samples}" | sort -n | sed -n '2p'
+}
+
+#
+# Bandwidth limit relative to the baseline. Dropping one of N rails should cut
+# about 1/N of the bandwidth. The drop limit sits halfway to that cut, and the
+# restore limit sits halfway back, so the two checks do not overlap.
+#
+perftest_bw_limit() {
+	baseline=$1
+	device_cnt=$2
+	direction=$3
+
+	awk -v b="${baseline}" -v n="${device_cnt}" -v d="${direction}" 'BEGIN {
+		if (d == "drop") {
+			printf "%.2f", b * (1 - 0.5 / n)
+		} else {
+			printf "%.2f", b * (1 - 0.25 / n)
+		}
+	}'
+}
+
+#
+# Wait until the newest progress lines show a bandwidth drop or restore.
+# On a drop, also require the newest ucp_put* protocol table to list exactly
+# the devices that are still up. New lines must carry a nonzero rate: a stalled
+# benchmark prints nothing, or prints a zero bandwidth.
+#
+wait_for_perftest_bw() {
+	pid=$1
+	file=$2
+	baseline=$3
+	device_cnt=$4
+	direction=$5
+	expected=$6
+	limit=$(perftest_bw_limit "${baseline}" "${device_cnt}" "${direction}")
+	start_count=$(perftest_progress_samples "${file}" | grep -c . || true)
+	# Only protocol tables printed after this point belong to the current step.
+	# An earlier table stays at the top of the file and must not satisfy the check.
+	mark=$(wc -c < "${file}" | tr -d ' ')
+	suffix="${file}.tail"
+	put_op_desc="remote memory write by ucp_put*"
+
+	if [[ "${direction}" == "drop" ]];
+	then
+		timeout=30
+	else
+		# Recovery is paced by UCX_KEEPALIVE_INTERVAL (20s)
+		timeout=90
+	fi
+
+	deadline=$((SECONDS + timeout))
+	while (( SECONDS < deadline ));
+	do
+		if ! kill -0 ${pid} 2>/dev/null;
+		then
+			echo "Error: ucx_perftest process ${pid} exited during bandwidth ${direction}"
+			tail -n 20 "${file}"
+			return 1
+		fi
+
+		samples=$(perftest_progress_samples "${file}" | tail -2)
+		count=$(perftest_progress_samples "${file}" | grep -c . || true)
+		if [[ ${count} -lt $((start_count + 2)) ]];
+		then
+			sleep 1
+			continue
+		fi
+
+		# Each line may miss the limit by 10%. A drop still has to be below
+		# that band, and a restore still has to be above it.
+		bw_ok=$(echo "${samples}" | awk -v lim="${limit}" -v dir="${direction}" '
+			BEGIN {noise = 0.10}
+			NR == 1 {bw1=$1; rate1=$2}
+			NR == 2 {bw2=$1; rate2=$2}
+			END {
+				nonzero=(bw1 > 0 && rate1 > 0 && bw2 > 0 && rate2 > 0)
+				if (dir == "drop") {
+					moved=(bw1 < lim * (1 + noise) && bw2 < lim * (1 + noise))
+				} else {
+					moved=(bw1 > lim * (1 - noise) && bw2 > lim * (1 - noise))
+				}
+				print (nonzero && moved) ? "yes" : "no"
+			}')
+
+		if [[ "${bw_ok}" != "yes" ]];
+		then
+			sleep 1
+			continue
+		fi
+
+		tail -c +$((mark + 1)) "${file}" > "${suffix}"
+		if active_devices_match "${suffix}" latest "${expected}" \
+				"${put_op_desc}";
+		then
+			:
+		elif [[ "${direction}" == "drop" ]] ||
+		     parse_active_devices "${suffix}" latest "${put_op_desc}" \
+				>/dev/null 2>&1;
+		then
+			# Drop is waiting for the reduced device list. Restore accepts a
+			# missing table, because UCX reuses the original configuration and
+			# does not print it again, but a new table must list every device.
+			sleep 1
+			continue
+		fi
+
+		echo "Bandwidth ${direction}: baseline ${baseline} MB/s, limit ${limit} MB/s, last samples: ${samples//$'\n'/, }"
+		return 0
+	done
+
+	echo "Error: bandwidth did not ${direction} within ${timeout}s (baseline ${baseline} MB/s, limit ${limit} MB/s)"
+	perftest_progress_samples "${file}" | tail -5
+	if [[ "${direction}" == "drop" ]];
+	then
+		tail -c +$((mark + 1)) "${file}" > "${suffix}"
+		verify_active_devices "${suffix}" latest "${expected}" \
+			"${put_op_desc}" || true
+	fi
+	tail -n 20 "${file}"
+	return 1
+}
+
+#
+# Stop ucx_perftest and a drop tool that is still running
+#
+stop_fault_tolerance() {
+	perftest_pids=$1
+	drop_pid=$2
+
+	if [[ -n "${drop_pid}" ]];
+	then
+		kill -9 ${drop_pid} 2>/dev/null || true
+	fi
+	kill_background_processes ${perftest_pids}
 }
 
 #
@@ -628,37 +814,76 @@ run_ucx_perftest_fault_tolerance() {
 	sleep ${settle_seconds} 
 
 	if ! verify_fault_tolerance_step ${perftest_pid} ${output_file} \
-			${config_cnt} "${devices}";
+			latest "${devices}";
 	then
-		kill_background_processes "${background_pids[@]}"
+		stop_fault_tolerance "${background_pids[*]}" ""
 		return 1
 	fi
 
 	echo "Baseline protocol configuration uses devices: ${devices}"
 
-	# Loop through active IB devices. Block each one in turn and verify traffic
-	for dev in $(get_active_ib_devnames)
-	do
-		echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
-		${drop_tool} -d ${dev} -s ${sl} -t ${tc} &
-		background_pids+=($!)
-		config_cnt=$((config_cnt + 1))
-
-		sleep ${settle_seconds}
-
-		expected_devices=$(echo "$expected_devices" | tr ' ' '\n' | grep -vFx "$dev" | paste -sd' ')
-
-		if ! verify_fault_tolerance_step ${perftest_pid} ${output_file} \
-				${config_cnt} "${expected_devices}";
+	# One device has nothing left to carry traffic once it is blocked.
+	# Two or more devices: block one, require a bandwidth drop with the
+	# benchmark still moving, then unblock and require the bandwidth back.
+	if [[ ${device_cnt} -ge 2 ]];
+	then
+		if ! baseline_bw=$(perftest_baseline_bw ${output_file});
 		then
-			kill_background_processes "${background_pids[@]}"
+			stop_fault_tolerance "${background_pids[*]}" ""
 			return 1
 		fi
+		echo "Baseline bandwidth: ${baseline_bw} MB/s"
 
-		echo "Reconfiguration ${config_cnt} uses devices: ${expected_devices}"
-	done
+		drop_pid=""
+		for dev in $(get_active_ib_devnames)
+		do
+			reduced_devices=$(echo "${devices}" | tr ' ' '\n' | grep -vFx "${dev}" | paste -sd' ')
+			echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
+			${drop_tool} -d ${dev} -s ${sl} -t ${tc} &
+			drop_pid=$!
 
-	kill_background_processes "${background_pids[@]}"
+			if ! wait_for_perftest_bw ${perftest_pid} ${output_file} \
+					${baseline_bw} ${device_cnt} drop "${reduced_devices}";
+			then
+				stop_fault_tolerance "${background_pids[*]}" "${drop_pid}"
+				return 1
+			fi
+
+			kill -9 ${drop_pid} 2>/dev/null || true
+			drop_pid=""
+			echo "Drop tool stopped on device ${dev}, waiting for bandwidth restore"
+
+			if ! wait_for_perftest_bw ${perftest_pid} ${output_file} \
+					${baseline_bw} ${device_cnt} restore "${devices}";
+			then
+				stop_fault_tolerance "${background_pids[*]}" ""
+				return 1
+			fi
+		done
+	else
+		for dev in $(get_active_ib_devnames)
+		do
+			echo "Blocking traffic with service level ${sl} or traffic class ${tc} on device ${dev}..."
+			${drop_tool} -d ${dev} -s ${sl} -t ${tc} &
+			background_pids+=($!)
+			config_cnt=$((config_cnt + 1))
+
+			sleep ${settle_seconds}
+
+			expected_devices=$(echo "$expected_devices" | tr ' ' '\n' | grep -vFx "$dev" | paste -sd' ')
+
+			if ! verify_fault_tolerance_step ${perftest_pid} ${output_file} \
+					${config_cnt} "${expected_devices}";
+			then
+				stop_fault_tolerance "${background_pids[*]}" ""
+				return 1
+			fi
+
+			echo "Reconfiguration ${config_cnt} uses devices: ${expected_devices}"
+		done
+	fi
+
+	stop_fault_tolerance "${background_pids[*]}" ""
 
 	unset UCX_IB_SL
 	unset UCX_IB_TRAFFIC_CLASS
