@@ -556,20 +556,23 @@ kill_background_processes() {
 }
 
 #
-# Fault Tolerance Test using ucx_perftest
+# Fault Tolerance Test using ucx_perftest.
+# Optional argument selects the failover mode: "auto" (default) or "token".
+# Token mode is rejected while indirect atomics are enabled.
 #
 run_ucx_perftest_fault_tolerance() {
+	failover_mode=${1:-auto}
 
 	if [[ $(uname -m) != "x86_64" ]]; then
 		echo "==== Skip UCX Perftest Fault Tolerance Test on $(uname -m) ===="
 		return 0
 	fi
 
-	echo "==== Running UCX Perftest Fault Tolerance Test ===="
+	echo "==== Running UCX Perftest Fault Tolerance Test (${failover_mode}) ===="
 
 	test_exe="${ucx_inst}/bin/ucx_perftest"
 	drop_tool="/hpc/local/oss/ucx/fault_tolerance/ucx_drop_tool"
-	output_file=ucx_perftest.stdout
+	output_file=ucx_perftest_${failover_mode}.stdout
 	settle_seconds=10
 	sl=$(( EXECUTOR_NUMBER + 1 ))
 	tc=$(( EXECUTOR_NUMBER + 31 ))
@@ -601,7 +604,16 @@ run_ucx_perftest_fault_tolerance() {
 	export UCX_IB_NUM_PATHS=1
 	export UCX_NET_DEVICES=$(get_active_ib_devnames | paste -sd,)
 	export UCX_MAX_RMA_RAILS=${device_cnt}
-	export UCX_TLS=rc_x 
+	export UCX_TLS=rc_x
+	if [[ "${failover_mode}" == "token" ]];
+	then
+		export UCX_FAILOVER_MODE=token
+		export UCX_IB_INDIRECT_ATOMIC=n
+	elif [[ "${failover_mode}" != "auto" ]];
+	then
+		echo "Error: unsupported failover mode '${failover_mode}'"
+		return 1
+	fi
 
 	args="-t ucp_put_lat    \
 		-n 1000000000000000 \
@@ -658,6 +670,8 @@ run_ucx_perftest_fault_tolerance() {
 	unset UCX_NET_DEVICES
 	unset UCX_MAX_RMA_RAILS
 	unset UCX_TLS
+	unset UCX_FAILOVER_MODE
+	unset UCX_IB_INDIRECT_ATOMIC
 
 	return 0
 }
@@ -1626,7 +1640,8 @@ run_tests() {
 	do_distributed_task 0 4 run_nt_buffer_transfer_tests
 
 	# fault tolerance tests
-	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance
+	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance auto
+	do_distributed_task 1 4 run_ucx_perftest_fault_tolerance token
 }
 
 run_asan_check() {
